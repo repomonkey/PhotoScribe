@@ -190,7 +190,7 @@ If you need consistent keywording across your catalogue, paste in your keyword l
 
 - **Create backup files** — makes a `.original` copy of each file before writing. On by default. Turn it off once you trust the workflow
 - **Append keywords** — adds new keywords to any existing ones rather than replacing them
-- **Skip title/caption if already present** — useful for re-running to add keywords to already-captioned files
+- **Existing title / Existing caption** — what to do when a photo already has one, set separately: *Replace* it, *Keep existing* (useful for re-running to add keywords to already-captioned files, or if you keep an ID in the title), or *Add to existing*, which puts the new text after the old. Text that cameras write by themselves, such as "OLYMPUS DIGITAL CAMERA", doesn't count as a caption
 - **Describe people in photos** — instructs the AI to describe people's positions, roles, and actions (it never tries to identify anyone by name)
 - **Auto-deduplicate similar keywords** — collapses plural and case variants so you don't end up with both "tree" and "trees"
 - **Keyword density** — Fewer / Standard / More, if you want shorter or richer keyword sets

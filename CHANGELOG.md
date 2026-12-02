@@ -2,6 +2,20 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.3] — 2026-12-02
+
+### Added
+- **Separate settings for existing titles and captions, with an option to add to them.** The single "Skip title/caption" checkbox is now two menus, each offering Replace, Keep existing or Add to existing. Adding puts the new text after the old, so a title holding the ID "ID-0042" becomes "ID-0042 – Dune grass at sunrise". Editing in Results and writing again in the same session starts from the original, so text doesn't pile up; adding to the same files in a later session does add more. If you had the checkbox ticked, both menus start on Keep existing. IPTC titles stop at 64 characters, so a long combined title is cut there, while the XMP title keeps all of it.
+
+### Fixed
+- **Text written by the camera no longer counts as a caption.** Some cameras fill the EXIF description with "OLYMPUS DIGITAL CAMERA", "SONY DSC", a file path or blank spaces (31 of them, in some Sony ARW files, issue #27). With skip ticked, PhotoScribe took that for a caption and never wrote a new one. Those, and a description that only repeats the title, are now ignored.
+- **darktable keywords and accented text now work when writing into the photo.** The fixes in 1.6.2 (`lr:HierarchicalSubject`) and 1.5.4 (UTF-8 IPTC) had reached sidecars and some internal functions, but not the one the window uses to write into files. All embedded writes now share the same code. Accented IPTC text already in a file, such as a city or byline, is converted to UTF-8 along with it. Replacing keywords now also clears old hierarchical keywords inside the photo, as it already did in sidecars.
+- **Keep existing works for RAW files with the title inside the RAW.** Only the sidecar was checked before.
+- **New sidecars get PhotoScribe's title and keywords even if the RAW has its own.** When a RAW already had an embedded title, caption or keywords, the first sidecar made from it kept those and dropped the new ones.
+- **Captions with line breaks are written in full.** The text after the first line break was passed to ExifTool as a separate instruction.
+- **If existing text can't be read, the file is reported as an error** when PhotoScribe has been asked to keep or add to it. Previously it was treated as empty and overwritten.
+- **Numeric titles are read exactly as written**, so "2024.10" no longer shows as "2024.1".
+
 ## [1.8.2] — 2026-10-14
 
 ### Fixed

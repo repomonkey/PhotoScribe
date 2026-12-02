@@ -504,7 +504,7 @@ class TestWriteEmbedded:
                          capture_output=True, text=True)
         meta = PhotoMetadata(title="AI Title", caption="C", keywords=[])
         MetadataWriter.write_metadata(str(img), meta, backup=False,
-                                      skip_existing=True)
+                                      title_mode="keep", caption_mode="keep")
         title, _, _ = MetadataWriter.read_existing_metadata(str(img))
         assert title == "Original Title"
 
@@ -576,7 +576,7 @@ class TestBatchWriteWorker:
         f = self._seed(tmp_path / "s.jpg", ["-IPTC:ObjectName=Keep Me"])
         MetadataWriteWorker(
             [(str(f), PhotoMetadata(title="AI", caption="C", keywords=["k"]))],
-            backup=False, append_keywords=True, skip_existing=True).run()
+            backup=False, append_keywords=True, title_mode="keep", caption_mode="keep").run()
         title, _, _ = MetadataWriter.read_existing_metadata(str(f))
         assert title == "Keep Me"
 
@@ -1631,3 +1631,229 @@ class TestQuitWithThreadsRunning:
         monkeypatch.setattr(w, "_hard_exit", lambda: exits.append(1))
         self._close(w)
         assert exits == [1]
+
+
+# ── Title/caption modes, caption detection, one write path (v1.8.3) ──
+
+def _seed_jpeg(path, *args):
+    make_jpeg(path)
+    if args:
+        photoscribe._run([MetadataWriter.find_exiftool(), "-overwrite_original",
+                          *args, str(path)], capture_output=True, text=True)
+    return path
+
+
+def _tags(path, *tags):
+    import json
+    r = photoscribe._run(
+        [MetadataWriter.find_exiftool(), "-j", "-G", *tags, str(path)],
+        capture_output=True, encoding="utf-8")
+    return json.loads(r.stdout, parse_int=str, parse_float=str)[0]
+
+
+def _app_write(path, meta, **kw):
+    """Write the way the window does."""
+    failures, notes = [], []
+    kw.setdefault("backup", False)
+    w = MetadataWriteWorker([(str(path), meta)], **kw)
+    w.file_done.connect(
+        lambda n, ok, msg: (notes if ok else failures).append(msg))
+    w.run()
+    assert not failures, failures
+    return [n for n in notes if n]
+
+
+@needs_exiftool
+class TestCaptionDetection:
+    """Cem: a title-only file with Skip ticked never got its caption, because
+    camera text in EXIF ImageDescription counted as one."""
+
+    @pytest.fixture(autouse=True)
+    def _use_qapp(self, qapp):
+        pass
+
+    @pytest.mark.parametrize("junk", [
+        "OLYMPUS DIGITAL CAMERA", "SONY DSC", "Exif_JPEG_PICTURE",
+        "DCIM\\100MEDIA\\DJI_0223.JPG", " " * 31, "ID-0042"])
+    def test_camera_text_is_not_a_caption(self, tmp_path, junk):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID-0042",
+                       f"-EXIF:ImageDescription={junk}")
+        _app_write(f, PhotoMetadata(title="AI", caption="AI caption"),
+                   title_mode="keep", caption_mode="keep")
+        t, c, _ = MetadataWriter.read_existing_metadata(str(f))
+        assert (t, c) == ("ID-0042", "AI caption")
+
+    @pytest.mark.parametrize("real", [
+        "Sony DSC test shots", "My Olympus digital camera", "Default settings"])
+    def test_real_captions_survive(self, tmp_path, real):
+        f = _seed_jpeg(tmp_path / "a.jpg", f"-EXIF:ImageDescription={real}")
+        _app_write(f, PhotoMetadata(title="AI", caption="AI caption"),
+                   caption_mode="keep")
+        assert MetadataWriter.read_existing_metadata(str(f))[1] == real
+
+    def test_numeric_id_is_read_exactly(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=2024.10")
+        assert MetadataWriter.read_existing_metadata(str(f))[0] == "2024.10"
+
+
+@needs_exiftool
+class TestTextModes:
+    @pytest.fixture(autouse=True)
+    def _use_qapp(self, qapp):
+        pass
+
+    def _read(self, f):
+        return MetadataWriter.read_existing_metadata(str(f))[:2]
+
+    def test_modes_are_independent(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID", "-XMP:Description=Old")
+        _app_write(f, PhotoMetadata(title="T", caption="C"),
+                   title_mode="keep", caption_mode="replace")
+        assert self._read(f) == ("ID", "C")
+
+    def test_add(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID", "-XMP:Description=Old.")
+        _app_write(f, PhotoMetadata(title="Dunes", caption="New."),
+                   title_mode="add", caption_mode="add")
+        assert self._read(f) == ("ID – Dunes", "Old. New.")
+
+    def test_add_to_nothing(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg")
+        meta = PhotoMetadata(title="Dunes", caption="New.")
+        for _ in range(2):
+            _app_write(f, meta, title_mode="add", caption_mode="add")
+        assert self._read(f) == ("Dunes", "New.")
+
+    def test_writing_twice_after_an_edit_does_not_pile_up(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID")
+        meta = PhotoMetadata(title="Dunes", caption="C")
+        _app_write(f, meta, title_mode="add")
+        meta.title = "Dunes at dawn"
+        _app_write(f, meta, title_mode="add")
+        assert self._read(f)[0] == "ID – Dunes at dawn"
+
+    def test_edit_made_elsewhere_between_writes_is_kept(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID")
+        meta = PhotoMetadata(title="Dunes", caption="C")
+        _app_write(f, meta, title_mode="add")
+        photoscribe._run([MetadataWriter.find_exiftool(), "-overwrite_original",
+                          "-XMP:Title=Mine", "-IPTC:ObjectName=Mine", str(f)],
+                         capture_output=True)
+        _app_write(f, meta, title_mode="add")
+        assert self._read(f)[0] == "Mine – Dunes"
+
+    def test_long_title_survives_the_iptc_limit(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID-0042")
+        long = "Dune grass catching the first light at Seven Mile Beach, Gerroa"
+        meta = PhotoMetadata(title=long, caption="C")
+        for _ in range(2):
+            _app_write(f, meta, title_mode="add")
+        assert self._read(f)[0] == f"ID-0042 – {long}"
+
+    def test_unreadable_file_is_an_error_not_an_overwrite(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(photoscribe, "_run",
+                            lambda *a, **k: FakeResult(returncode=1))
+        with pytest.raises(RuntimeError):
+            MetadataWriter._embedded_args(
+                "x.jpg", PhotoMetadata(title="T"), title_mode="add")
+
+    @pytest.mark.parametrize("mode,title", [("keep", "ID"), ("add", "ID – T")])
+    def test_raw_sidecar_uses_title_inside_the_raw(self, tmp_path, mode, title):
+        tif = tmp_path / "a.tif"
+        Image.new("RGB", (32, 32)).save(str(tif))
+        raw = tif.rename(tmp_path / "a.dng")
+        photoscribe._run([MetadataWriter.find_exiftool(), "-overwrite_original",
+                          "-XMP:Title=ID", str(raw)], capture_output=True)
+        assert MetadataWriter.read_existing_metadata(str(raw))[0] == "ID"
+        for _ in range(2):
+            _app_write(raw, PhotoMetadata(title="T", caption="C")
+                       if mode == "keep" else self._meta(), title_mode=mode,
+                       use_sidecar=True, adobe_naming=True)
+        assert self._read(tmp_path / "a.xmp") == (title, "C")
+
+    def _meta(self):
+        if not hasattr(self, "_m"):
+            self._m = PhotoMetadata(title="T", caption="C")
+        return self._m
+
+    @pytest.mark.parametrize("append,kws", [(False, ["new"]), (True, ["old", "new"])])
+    def test_new_sidecar_is_not_overridden_by_the_raw(self, tmp_path, append, kws):
+        tif = tmp_path / "a.tif"
+        Image.new("RGB", (32, 32)).save(str(tif))
+        raw = tif.rename(tmp_path / "a.dng")
+        photoscribe._run([MetadataWriter.find_exiftool(), "-overwrite_original",
+                          "-XMP:Title=ID", "-XMP:Description=Old",
+                          "-XMP:Subject=old", str(raw)], capture_output=True)
+        # One write only: a second one used to hide the problem
+        _app_write(raw, PhotoMetadata(title="T", caption="C", keywords=["new"]),
+                   title_mode="add", append_keywords=append,
+                   use_sidecar=True, adobe_naming=True)
+        t, c, k = MetadataWriter.read_existing_metadata(str(tmp_path / "a.xmp"))
+        assert (t, c, k) == ("ID – T", "C", kws)
+
+    def test_generation_marks_kept_and_base(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID", "-XMP:Description=Old")
+        photo = photoscribe.PhotoItem(str(f), "a.jpg")
+        meta = PhotoMetadata(title="T", caption="C")
+        make_worker(title_mode="add", caption_mode="keep")._apply_existing_text(
+            photo, meta)
+        assert (meta.title, meta.title_base) == ("T", "ID")
+        assert meta.caption == "Old" and meta.caption_kept
+        # Write, regenerate, write: still one ID and one title
+        _app_write(f, meta, title_mode="add", caption_mode="keep")
+        photo.metadata = meta
+        again = PhotoMetadata(title="T2", caption="C2")
+        make_worker(title_mode="add")._apply_existing_text(photo, again)
+        _app_write(f, again, title_mode="add")
+        assert self._read(f)[0] == "ID – T2"
+
+
+@needs_exiftool
+class TestAppWritePath:
+    """The darktable and accent fixes were only in functions the window
+    doesn't call. These go through the one it does."""
+
+    @pytest.fixture(autouse=True)
+    def _use_qapp(self, qapp):
+        pass
+
+    def test_darktable_keywords(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP-lr:HierarchicalSubject=stale")
+        _app_write(f, PhotoMetadata(title="T", caption="C", keywords=["a", "b"]))
+        _app_write(f, PhotoMetadata(title="T", caption="C", keywords=["b", "c"]),
+                   append_keywords=True)
+        t = _tags(f, "-HierarchicalSubject", "-Subject", "-Keywords")
+        assert t["XMP:HierarchicalSubject"] == ["a", "b", "c"]
+        assert t["XMP:Subject"] == t["IPTC:Keywords"] == ["a", "b", "c"]
+
+    def test_utf8_iptc_and_no_warning(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg")
+        notes = _app_write(f, PhotoMetadata(title="Château", caption="Niño 東京",
+                                            keywords=["Nîmes"]))
+        t = _tags(f, "-IPTC:all")
+        assert t["IPTC:CodedCharacterSet"] == "UTF8"
+        assert t["IPTC:Caption-Abstract"] == "Niño 東京"
+        assert notes == []
+
+    @pytest.mark.parametrize("append,kws", [
+        (False, ["Nîmes", "x"]), (True, ["Niño", "b", "Nîmes", "x"])])
+    def test_existing_latin1_iptc_is_reencoded(self, tmp_path, append, kws):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-IPTC:City=Málaga",
+                       "-IPTC:By-line=José", "-IPTC:By-line=Ana",
+                       "-IPTC:Keywords=Niño", "-IPTC:Keywords=b")
+        for _ in range(2):
+            _app_write(f, PhotoMetadata(title="T", caption="C",
+                                        keywords=["Nîmes", "x"]),
+                       append_keywords=append)
+        t = _tags(f, "-IPTC:all")
+        assert t["IPTC:City"] == "Málaga"
+        assert t["IPTC:By-line"] == ["José", "Ana"]
+        assert t["IPTC:Keywords"] == kws
+
+    def test_multi_line_caption(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a & b.jpg")
+        cap = "Line one & <b> é &amp;\n\nLine $two @x \\"
+        _app_write(f, PhotoMetadata(title="A & B", caption=cap, keywords=["R&B"]))
+        t = _tags(f, "-XMP:Title", "-XMP:Description", "-IPTC:Keywords")
+        assert t["XMP:Description"] == cap
+        assert t["XMP:Title"] == "A & B" and t["IPTC:Keywords"] == "R&B"

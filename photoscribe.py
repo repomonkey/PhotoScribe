@@ -61,7 +61,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -663,11 +663,18 @@ class PhotoMetadata:
     title: str = ""
     caption: str = ""
     keywords: list = field(default_factory=list)
-    # When "skip if already present" is on and the file already had a
+    # When set to keep what's on file and the file already had a
     # title/caption, we show (and keep) the existing value rather than the
     # AI's — these flags let the UI mark it as "kept".
     title_kept: bool = False
     caption_kept: bool = False
+    # What was on file before we wrote, and the text we last wrote. If the
+    # file still holds what we wrote, a second write starts again from the
+    # original instead of adding to our own text.
+    title_base: str = ""
+    title_written: str = ""
+    caption_base: str = ""
+    caption_written: str = ""
     # Ready-to-post text for social platforms, keyed by POST_TARGETS id. Shown
     # in Results with a copy button; never written into the photo.
     posts: dict = field(default_factory=dict)
@@ -681,6 +688,57 @@ class PhotoItem:
     status: str = "pending"  # pending, processing, done, error
     error_msg: str = ""
     gpx_coords: Optional[tuple] = None  # (lat, lon) matched from a GPX track
+
+
+# ─────────────────────────────────────────────────────────
+# Existing titles and captions
+# ─────────────────────────────────────────────────────────
+
+# What to do when a file already has a title (or caption).
+TEXT_MODES = [
+    ("replace", "Replace"),
+    ("keep", "Keep existing"),
+    ("add", "Add to existing"),
+]
+TEXT_JOIN = {"title": " – ", "caption": " "}
+
+# Text cameras put in EXIF ImageDescription by themselves. Not a caption.
+CAMERA_DESCRIPTION_RE = re.compile(
+    r"((olympus|konica minolta|minolta|pentax|samsung|kodak|sony) )?"
+    r"digital (still )?camera"
+    r"|samsung camera pictures|sony dsc"
+    r"|exif[_ ]jpeg([_ ]picture)?|dcf 1\.0|default"
+    r"|dcim[\\/]\S+|dji_\d+(\.\w+)?",
+    re.IGNORECASE)
+
+
+def same_text(a, b):
+    """Equal apart from whitespace."""
+    return " ".join(str(a).split()) == " ".join(str(b).split())
+
+
+def original_text(name, metadata, existing):
+    """The title or caption on file before PhotoScribe wrote to it."""
+    written = getattr(metadata, name + "_written")
+    if written and same_text(existing, written):
+        return getattr(metadata, name + "_base")
+    return existing
+
+
+def text_to_write(name, metadata, existing, mode):
+    """The title or caption to put in the file, or None to leave it alone."""
+    text = getattr(metadata, name)
+    base = original_text(name, metadata, existing)
+    if mode == "keep" and base:
+        return None
+    if mode == "add" and base:
+        if not text.strip() or same_text(base, text):
+            text = base
+        else:
+            text = base + TEXT_JOIN[name] + text
+    setattr(metadata, name + "_base", base)
+    setattr(metadata, name + "_written", text)
+    return text
 
 
 # ─────────────────────────────────────────────────────────
@@ -782,7 +840,8 @@ class OllamaWorker(QThread):
 
     def __init__(self, photos, model, prompt, context, ollama_url,
                  keywords_list=None, backend="ollama", max_tokens=2048,
-                 describe_people=True, skip_existing=False,
+                 describe_people=True, title_mode="replace",
+                 caption_mode="replace", use_sidecar=False, adobe_naming=False,
                  gps_lookup=False, has_manual_location=False,
                  exif_date=False, has_manual_date=False,
                  file_style="catalogue", post_targets=None, first_person=False,
@@ -797,7 +856,10 @@ class OllamaWorker(QThread):
         self.backend = backend  # "ollama" or "openai"
         self.max_tokens = max_tokens
         self.describe_people = describe_people
-        self.skip_existing = skip_existing
+        self.title_mode = title_mode
+        self.caption_mode = caption_mode
+        self.use_sidecar = use_sidecar
+        self.adobe_naming = adobe_naming
         # Location is resolved per photo at generation time (not once at load),
         # so ticking the option or re-running Regenerate takes effect, and a
         # folder spanning several places tags each photo with its own.
@@ -826,6 +888,29 @@ class OllamaWorker(QThread):
 
     def cancel(self):
         self._cancelled = True
+
+    def _apply_existing_text(self, photo, meta):
+        """When keeping, the existing title/caption is what stays on the file,
+        so show that (marked "kept") in Results, not the AI's discarded one.
+        (We still generate, because keywords are always produced.) When
+        adding, note what the new text will be added to."""
+        modes = {"title": self.title_mode, "caption": self.caption_mode}
+        if set(modes.values()) == {"replace"}:
+            return
+        on_file = MetadataWriter.read_existing_text(
+            photo.filepath, self.use_sidecar, self.adobe_naming)
+        for name, existing in zip(("title", "caption"), on_file):
+            if modes[name] == "keep" and existing:
+                setattr(meta, name, existing)
+                setattr(meta, name + "_kept", True)
+            elif modes[name] == "add":
+                old = photo.metadata
+                if old:
+                    # Regenerating: add to the original, not to our own text
+                    setattr(meta, name + "_written",
+                            getattr(old, name + "_written"))
+                    existing = original_text(name, old, existing)
+                setattr(meta, name + "_base", existing)
 
     def _encode_image(self, filepath):
         """Load and resize image for the model. Handles RAW files via rawpy."""
@@ -1541,19 +1626,8 @@ class OllamaWorker(QThread):
                             f"Try a different model, or increase Keyword density."
                         )
 
-                    # When "skip if already present" is on, the existing
-                    # title/caption is what actually gets written — so show that
-                    # (marked "kept") in Results, not the AI's discarded one.
-                    # (We still generate, because keywords are always produced.)
-                    if self.skip_existing and not self.posts_only:
-                        e_title, e_caption, _ = \
-                            MetadataWriter.read_existing_metadata(photo.filepath)
-                        if e_title:
-                            meta.title = e_title
-                            meta.title_kept = True
-                        if e_caption:
-                            meta.caption = e_caption
-                            meta.caption_kept = True
+                    if not self.posts_only:
+                        self._apply_existing_text(photo, meta)
 
                     elapsed = time.monotonic() - photo_start
                     per_photo_times.append(elapsed)
@@ -1676,13 +1750,16 @@ class MetadataWriter:
                 if k is not None and str(k).strip()]
 
     @staticmethod
-    def read_existing_metadata(filepath):
+    def read_existing_metadata(filepath, strict=False):
         """Read existing title, caption, keywords across IPTC, XMP and EXIF.
 
         Checking all carriers (not just IPTC) means the skip/append logic works
         regardless of where the existing tool stored them — e.g. Photo Mechanic
         and Lightroom often write the caption to XMP dc:description, not just
         IPTC:Caption-Abstract.
+
+        strict raises if the file can't be read, so a write that must preserve
+        existing text never mistakes a failed read for an empty field.
         """
         try:
             exiftool = MetadataWriter.find_exiftool() or "exiftool"
@@ -1695,13 +1772,15 @@ class MetadataWriter:
                 capture_output=True, text=True, timeout=15
             )
             if result.returncode == 0:
-                data = json.loads(result.stdout)
+                # Numbers stay as text: an ID like 2024.10 isn't 2024.1
+                data = json.loads(result.stdout, parse_int=str, parse_float=str)
                 if data:
                     entry = data[0]
-                    title = entry.get("ObjectName") or entry.get("Title") or ""
-                    caption = (entry.get("Caption-Abstract")
-                               or entry.get("Description")
-                               or entry.get("ImageDescription") or "")
+                    title = MetadataWriter._first_text(
+                        entry, ("ObjectName", "Title"))
+                    caption = MetadataWriter._first_text(
+                        entry, ("Caption-Abstract", "Description",
+                                "ImageDescription"), title=title)
                     keywords = entry.get("Keywords")
                     if not keywords:
                         keywords = entry.get("Subject") or []
@@ -1713,10 +1792,69 @@ class MetadataWriter:
                         keywords = [keywords]
                     keywords = [str(k).strip() for k in keywords
                                 if k is not None and str(k).strip()]
-                    return str(title), str(caption), keywords
-        except Exception:
-            pass
+                    return title, caption, keywords
+            elif strict:
+                raise RuntimeError(result.stderr or "ExifTool failed")
+        except Exception as e:
+            if strict:
+                raise RuntimeError(f"couldn't read existing metadata: {e}")
         return "", "", []
+
+    @staticmethod
+    def _first_text(entry, tags, title=None):
+        """First tag holding real text. For captions (title given), camera
+        boilerplate and a bare copy of the title don't count."""
+        values = []
+        for tag in tags:
+            value = entry.get(tag)
+            text = "" if value is None else str(value).strip()
+            if text and title is not None and (
+                    CAMERA_DESCRIPTION_RE.fullmatch(text)
+                    or same_text(text, title)):
+                continue
+            if text:
+                values.append(text)
+        if not values:
+            return ""
+        first = values[0]
+        # IPTC cuts titles at 64 bytes and captions at 2000, so use the full
+        # version when another field has it.
+        if len(first.encode("utf-8")) >= 60:
+            for other in values[1:]:
+                if len(other) > len(first) and other.startswith(first[:-2]):
+                    return other
+        return first
+
+    @staticmethod
+    def _sidecar_path(raw_path, adobe_naming=False):
+        """The XMP sidecar to write for a RAW file."""
+        adobe = Path(raw_path).with_suffix(".xmp")
+        full = Path(str(raw_path) + ".xmp")
+        xmp_path, other = (adobe, full) if adobe_naming else (full, adobe)
+        # If a sidecar already exists under the OTHER naming convention, write
+        # to that one instead of creating a second file. Two sidecars for one
+        # RAW means the cataloguer keeps reading its own and never sees what we
+        # wrote — and any rating/label living in it gets stranded.
+        if not xmp_path.exists() and other.exists():
+            return other
+        return xmp_path
+
+    @staticmethod
+    def read_existing_text(filepath, use_sidecar=False, adobe_naming=False,
+                           strict=False):
+        """Existing (title, caption) as a write would find them: for a RAW
+        with a sidecar, the sidecar first, then the RAW itself."""
+        title = caption = ""
+        if use_sidecar and Path(filepath).suffix.lower() in RAW_EXTENSIONS:
+            xmp_path = MetadataWriter._sidecar_path(filepath, adobe_naming)
+            if xmp_path.exists():
+                title, caption, _ = MetadataWriter.read_existing_metadata(
+                    str(xmp_path), strict=strict)
+        if not (title and caption):
+            t, c, _ = MetadataWriter.read_existing_metadata(
+                str(filepath), strict=strict)
+            title, caption = title or t, caption or c
+        return title, caption
 
     @staticmethod
     def _sidecar_paths(filepath):
@@ -1808,75 +1946,92 @@ class MetadataWriter:
             return []
 
     @staticmethod
+    def _embedded_args(filepath, metadata, backup=True, append_keywords=False,
+                       title_mode="replace", caption_mode="replace"):
+        """ExifTool arguments that write the title, caption and keywords into
+        one file. Every embedded write goes through here, so a fix to one
+        can't miss the others."""
+        args = []
+        if not backup:
+            args.append("-overwrite_original")
+
+        # Mark the IPTC block as UTF-8 so accented keywords (e.g. "Château de
+        # Chenonceau") survive. Without this, exiftool falls back to Latin-1
+        # and readers like Lightroom show a "?" for the accented characters.
+        # Copying the file's own IPTC first re-encodes what's already there;
+        # otherwise an existing accented city or byline would be garbled.
+        # Keywords stay out of the copy because they are rebuilt below.
+        args += ["-tagsFromFile", "@", "-iptc:all", "--iptc:Keywords",
+                 "-codedcharacterset=utf8"]
+
+        # Check existing metadata if we need to keep it or add to it
+        title, caption, existing_keywords = "", "", []
+        if append_keywords or title_mode != "replace" or caption_mode != "replace":
+            title, caption, existing_keywords = \
+                MetadataWriter.read_existing_metadata(filepath, strict=True)
+
+        text = text_to_write("title", metadata, title, title_mode)
+        if text is not None:
+            args.append(f"-IPTC:ObjectName={text}")
+            args.append(f"-XMP:Title={text}")
+
+        text = text_to_write("caption", metadata, caption, caption_mode)
+        if text is not None:
+            args.append(f"-IPTC:Caption-Abstract={text}")
+            args.append(f"-XMP:Description={text}")
+            args.append(f"-EXIF:ImageDescription={text}")
+
+        # Keywords. ExifTool processes args in order, so a bare = clears the
+        # list and the assignments after it build the new one. IPTC is rebuilt
+        # even when appending, so old keywords are re-encoded as UTF-8 too.
+        kw_list = MetadataWriter._norm_keywords(metadata.keywords)
+        args.append("-IPTC:Keywords=")
+        if append_keywords:
+            existing_lower = {k.lower() for k in existing_keywords}
+            kw_list = [kw for kw in kw_list if kw.lower() not in existing_lower]
+            for kw in existing_keywords:
+                args.append(f"-IPTC:Keywords={kw}")
+            op = "+="
+        else:
+            args.append("-XMP:Subject=")
+            args.append("-XMP-lr:HierarchicalSubject=")
+            op = "="
+        for kw in kw_list:
+            args.append(f"-IPTC:Keywords={kw}")
+            args.append(f"-XMP:Subject{op}{kw}")
+            # darktable only reads keywords from here
+            args.append(f"-XMP-lr:HierarchicalSubject{op}{kw}")
+        return args
+
+    @staticmethod
+    def _argfile_lines(args):
+        """Args for ExifTool's -@ input, which takes one per line. A line break
+        inside a caption would be read as a new argument, so those files are
+        sent with HTML escaping (-E)."""
+        if not any("\n" in a or "\r" in a for a in args):
+            return list(args)
+        return ["-E"] + [
+            a.replace("&", "&amp;").replace("\r\n", "\n")
+             .replace("\r", "\n").replace("\n", "&#xa;")
+            for a in args]
+
+    @staticmethod
     def write_metadata(filepath, metadata: PhotoMetadata, backup=True,
-                       append_keywords=False, skip_existing=False,
+                       append_keywords=False, title_mode="replace",
+                       caption_mode="replace",
                        use_sidecar=False, adobe_naming=False):
         """Write title, caption, keywords to file (or XMP sidecar) via exiftool."""
         p = Path(filepath)
         if use_sidecar and p.suffix.lower() in RAW_EXTENSIONS:
             return MetadataWriter._write_sidecar(
                 p, metadata, adobe_naming=adobe_naming,
-                skip_existing=skip_existing, append_keywords=append_keywords)
+                title_mode=title_mode, caption_mode=caption_mode,
+                append_keywords=append_keywords)
 
         exiftool = MetadataWriter.find_exiftool() or "exiftool"
-        # Mark the IPTC block as UTF-8 so accented keywords (e.g. "Château de
-        # Chenonceau") survive. Without this, exiftool falls back to Latin-1
-        # and readers like Lightroom show a "?" for the accented characters.
-        args = [exiftool, "-codedcharacterset=utf8"]
-
-        if not backup:
-            args.append("-overwrite_original")
-
-        # Check existing metadata if we need to skip or append
-        existing_title, existing_caption, existing_keywords = "", "", []
-        if skip_existing or append_keywords:
-            existing_title, existing_caption, existing_keywords = \
-                MetadataWriter.read_existing_metadata(filepath)
-
-        # Title: skip if exists and skip_existing is on
-        if not (skip_existing and existing_title):
-            args.append(f"-IPTC:ObjectName={metadata.title}")
-            args.append(f"-XMP:Title={metadata.title}")
-
-        # Caption: skip if exists and skip_existing is on
-        if not (skip_existing and existing_caption):
-            args.append(f"-IPTC:Caption-Abstract={metadata.caption}")
-            args.append(f"-XMP:Description={metadata.caption}")
-            args.append(f"-EXIF:ImageDescription={metadata.caption}")
-
-        # Keywords: append or replace
-        kw_list = MetadataWriter._norm_keywords(metadata.keywords)
-        if append_keywords:
-            existing_lower = {k.lower() for k in existing_keywords}
-            new_keywords = [
-                kw for kw in kw_list
-                if kw.lower() not in existing_lower
-            ]
-            for kw in new_keywords:
-                args.append(f"-IPTC:Keywords+={kw}")
-                args.append(f"-XMP:Subject+={kw}")
-                args.append(f"-XMP-lr:HierarchicalSubject+={kw}")
-        else:
-            # Two-pass: clear all keywords first, then write new ones
-            clear_args = [exiftool]
-            if not backup:
-                clear_args.append("-overwrite_original")
-            clear_args.extend([
-                "-IPTC:Keywords=",
-                "-XMP:Subject=",
-                "-XMP-lr:HierarchicalSubject=",
-                filepath
-            ])
-            _run(clear_args, capture_output=True, text=True, timeout=15)
-
-            # Now add the new keywords
-            for kw in kw_list:
-                args.append(f"-IPTC:Keywords+={kw}")
-                args.append(f"-XMP:Subject+={kw}")
-                args.append(f"-XMP-lr:HierarchicalSubject+={kw}")
-
-        args.append(filepath)
-
+        args = [exiftool] + MetadataWriter._embedded_args(
+            filepath, metadata, backup=backup, append_keywords=append_keywords,
+            title_mode=title_mode, caption_mode=caption_mode) + [filepath]
         result = _run(args, capture_output=True, text=True, timeout=30)
         if result.returncode != 0:
             raise RuntimeError(f"exiftool error: {result.stderr}")
@@ -1884,38 +2039,42 @@ class MetadataWriter:
 
     @staticmethod
     def _write_sidecar(raw_path: Path, metadata: PhotoMetadata, adobe_naming=False,
-                       gps_coords=None,
-                       skip_existing=False, append_keywords=False):
+                       gps_coords=None, title_mode="replace",
+                       caption_mode="replace", append_keywords=False):
         """Write metadata to an XMP sidecar alongside the RAW file.
 
-        Honours skip_existing and append_keywords the same way the embedded
-        path does, reading what's already in the sidecar so existing captions
-        (e.g. from Photo Mechanic) aren't overwritten.
+        Honours the title/caption modes and append_keywords the same way the
+        embedded path does, reading what's already in the sidecar (then the
+        RAW) so existing captions (e.g. from Photo Mechanic) aren't overwritten.
         """
         exiftool = MetadataWriter.find_exiftool() or "exiftool"
-        xmp_path = raw_path.with_suffix(".xmp") if adobe_naming else Path(str(raw_path) + ".xmp")
+        xmp_path = MetadataWriter._sidecar_path(raw_path, adobe_naming)
 
-        # If a sidecar already exists under the OTHER naming convention, write
-        # to that one instead of creating a second file. Two sidecars for one
-        # RAW means the cataloguer keeps reading its own and never sees what we
-        # wrote — and any rating/label living in it gets stranded.
+        # Create a new sidecar from the RAW's own metadata first. Done in one
+        # step with the write below, a title or keywords already inside the RAW
+        # win over the ones we're setting. If the RAW has nothing to copy, no
+        # file appears and the write creates it.
         if not xmp_path.exists():
-            other = (Path(str(raw_path) + ".xmp") if adobe_naming
-                     else raw_path.with_suffix(".xmp"))
-            if other.exists():
-                xmp_path = other
+            _run([exiftool, "-o", str(xmp_path), str(raw_path)],
+                 capture_output=True, text=True, timeout=30)
 
-        existing_title, existing_caption, existing_keywords = "", "", []
-        if (skip_existing or append_keywords) and xmp_path.exists():
-            existing_title, existing_caption, existing_keywords = \
-                MetadataWriter.read_existing_metadata(str(xmp_path))
+        existing_keywords = []
+        if append_keywords and xmp_path.exists():
+            _, _, existing_keywords = MetadataWriter.read_existing_metadata(
+                str(xmp_path), strict=True)
+        title = caption = ""
+        if title_mode != "replace" or caption_mode != "replace":
+            title, caption = MetadataWriter.read_existing_text(
+                raw_path, True, adobe_naming, strict=True)
 
         args = [exiftool, "-overwrite_original"]
 
-        if not (skip_existing and existing_title):
-            args.append(f"-XMP-dc:Title={metadata.title}")
-        if not (skip_existing and existing_caption):
-            args.append(f"-XMP-dc:Description={metadata.caption}")
+        # Kept text is written back too: it may only be in the RAW so far, and
+        # a catalogue reading the sidecar wouldn't see it.
+        text = text_to_write("title", metadata, title, title_mode)
+        args.append(f"-XMP-dc:Title={title if text is None else text}")
+        text = text_to_write("caption", metadata, caption, caption_mode)
+        args.append(f"-XMP-dc:Description={caption if text is None else text}")
 
         kw_list = MetadataWriter._norm_keywords(metadata.keywords)
         if append_keywords:
@@ -1948,10 +2107,6 @@ class MetadataWriter:
                 args.append(f"-XMP-exif:GPSLatitude={lat}")
                 args.append(f"-XMP-exif:GPSLongitude={lon}")
 
-        # Nothing left to write (everything skipped) — leave the sidecar as-is
-        if len(args) <= 2:
-            return True
-
         if xmp_path.exists():
             args.append(str(xmp_path))
         else:
@@ -1964,8 +2119,8 @@ class MetadataWriter:
 
     @staticmethod
     def write_metadata_batch(items, backup=True, append_keywords=False,
-                             skip_existing=False, use_sidecar=False,
-                             adobe_naming=False):
+                             title_mode="replace", caption_mode="replace",
+                             use_sidecar=False, adobe_naming=False):
         """Write metadata to multiple files using exiftool -stay_open batch mode.
 
         items: list of (filepath, PhotoMetadata) tuples.
@@ -2002,49 +2157,11 @@ class MetadataWriter:
                 )
 
                 for filepath, metadata in regular_items:
-                    arg_lines = []
-                    # UTF-8 IPTC so accented keywords aren't mangled to "?".
-                    arg_lines.append("-codedcharacterset=utf8")
-                    if not backup:
-                        arg_lines.append("-overwrite_original")
-
-                    # Check existing metadata if we need to skip or append
-                    existing_title, existing_caption, existing_keywords = "", "", []
-                    if skip_existing or append_keywords:
-                        existing_title, existing_caption, existing_keywords = \
-                            MetadataWriter.read_existing_metadata(filepath)
-
-                    # Title
-                    if not (skip_existing and existing_title):
-                        arg_lines.append(f"-IPTC:ObjectName={metadata.title}")
-                        arg_lines.append(f"-XMP:Title={metadata.title}")
-
-                    # Caption
-                    if not (skip_existing and existing_caption):
-                        arg_lines.append(f"-IPTC:Caption-Abstract={metadata.caption}")
-                        arg_lines.append(f"-XMP:Description={metadata.caption}")
-                        arg_lines.append(f"-EXIF:ImageDescription={metadata.caption}")
-
-                    # Keywords
-                    if append_keywords:
-                        existing_lower = {k.lower() for k in existing_keywords}
-                        new_keywords = [
-                            kw for kw in metadata.keywords
-                            if kw.lower() not in existing_lower
-                        ]
-                        for kw in new_keywords:
-                            arg_lines.append(f"-IPTC:Keywords+={kw}")
-                            arg_lines.append(f"-XMP:Subject+={kw}")
-                            arg_lines.append(f"-XMP-lr:HierarchicalSubject+={kw}")
-                    else:
-                        arg_lines.append("-IPTC:Keywords=")
-                        arg_lines.append("-XMP:Subject=")
-                        arg_lines.append("-XMP-lr:HierarchicalSubject=")
-                        for kw in metadata.keywords:
-                            arg_lines.append(f"-IPTC:Keywords+={kw}")
-                            arg_lines.append(f"-XMP:Subject+={kw}")
-                            arg_lines.append(f"-XMP-lr:HierarchicalSubject+={kw}")
-
+                    arg_lines = MetadataWriter._argfile_lines(
+                        MetadataWriter._embedded_args(
+                            filepath, metadata, backup=backup,
+                            append_keywords=append_keywords,
+                            title_mode=title_mode, caption_mode=caption_mode))
                     arg_lines.append(filepath)
                     arg_lines.append("-execute")
 
@@ -2064,8 +2181,9 @@ class MetadataWriter:
         for filepath, metadata in sidecar_items:
             try:
                 MetadataWriter._write_sidecar(
-                    Path(filepath), metadata, adobe_naming=adobe_naming
-                )
+                    Path(filepath), metadata, adobe_naming=adobe_naming,
+                    title_mode=title_mode, caption_mode=caption_mode,
+                    append_keywords=append_keywords)
                 success += 1
             except Exception as e:
                 errors.append(f"{os.path.basename(filepath)}: {e}")
@@ -2089,13 +2207,14 @@ class MetadataWriteWorker(QThread):
     finished_writing = Signal(int, int)  # success_count, error_count
 
     def __init__(self, items, backup=True, append_keywords=False,
-                 skip_existing=False, use_sidecar=False, adobe_naming=False,
-                 gps_by_file=None):
+                 title_mode="replace", caption_mode="replace",
+                 use_sidecar=False, adobe_naming=False, gps_by_file=None):
         super().__init__()
         self.items = items  # list of (filepath, PhotoMetadata)
         self.backup = backup
         self.append_keywords = append_keywords
-        self.skip_existing = skip_existing
+        self.title_mode = title_mode
+        self.caption_mode = caption_mode
         self.use_sidecar = use_sidecar
         self.adobe_naming = adobe_naming
         # {filepath: (lat, lon)} — only written to files with no GPS yet
@@ -2121,6 +2240,9 @@ class MetadataWriteWorker(QThread):
         for line in lines:
             if line.lower().startswith("warning:"):
                 text = line[len("warning:"):].strip()
+                # Just means the file had no IPTC to re-encode
+                if text.lower().startswith("no writable tags set from"):
+                    continue
                 out.append(text.rsplit(" - ", 1)[0] if " - " in text else text)
         return "; ".join(dict.fromkeys(out))
 
@@ -2269,7 +2391,8 @@ class MetadataWriteWorker(QThread):
                 MetadataWriter._write_sidecar(
                     Path(filepath), metadata,
                     adobe_naming=self.adobe_naming,
-                    skip_existing=self.skip_existing,
+                    title_mode=self.title_mode,
+                    caption_mode=self.caption_mode,
                     append_keywords=self.append_keywords,
                     gps_coords=self.gps_by_file.get(filepath),
                 )
@@ -2290,48 +2413,11 @@ class MetadataWriteWorker(QThread):
         Does NOT include the filepath or -execute terminator — those are
         appended by the caller.
         """
-        arg_lines = []
-
-        if not self.backup:
-            arg_lines.append("-overwrite_original")
-
-        # Read existing metadata if needed for skip/append logic
-        existing_title, existing_caption, existing_keywords = "", "", []
-        if self.skip_existing or self.append_keywords:
-            existing_title, existing_caption, existing_keywords = \
-                MetadataWriter.read_existing_metadata(filepath)
-
-        # Title
-        if not (self.skip_existing and existing_title):
-            arg_lines.append(f"-IPTC:ObjectName={metadata.title}")
-            arg_lines.append(f"-XMP:Title={metadata.title}")
-
-        # Caption
-        if not (self.skip_existing and existing_caption):
-            arg_lines.append(f"-IPTC:Caption-Abstract={metadata.caption}")
-            arg_lines.append(f"-XMP:Description={metadata.caption}")
-            arg_lines.append(f"-EXIF:ImageDescription={metadata.caption}")
-
-        # Keywords
-        kw_list = MetadataWriter._norm_keywords(metadata.keywords)
-        if self.append_keywords:
-            existing_lower = {k.lower() for k in existing_keywords}
-            new_keywords = [
-                kw for kw in kw_list
-                if kw.lower() not in existing_lower
-            ]
-            for kw in new_keywords:
-                arg_lines.append(f"-IPTC:Keywords+={kw}")
-                arg_lines.append(f"-XMP:Subject+={kw}")
-        else:
-            # Replace mode: use plain = for each keyword. ExifTool processes
-            # args in order, so the first = clears the list and subsequent =
-            # assignments append to it within the same -execute block.
-            arg_lines.append("-IPTC:Keywords=")
-            arg_lines.append("-XMP:Subject=")
-            for kw in kw_list:
-                arg_lines.append(f"-IPTC:Keywords={kw}")
-                arg_lines.append(f"-XMP:Subject={kw}")
+        arg_lines = MetadataWriter._argfile_lines(
+            MetadataWriter._embedded_args(
+                filepath, metadata, backup=self.backup,
+                append_keywords=self.append_keywords,
+                title_mode=self.title_mode, caption_mode=self.caption_mode))
 
         # GPS coordinates — only written if supplied and file has no GPS already
         coords = self.gps_by_file.get(filepath)
@@ -3388,12 +3474,6 @@ class PhotoScribe(QMainWindow):
         self.append_keywords_check.setChecked(False)
         checks_grid.addWidget(self.append_keywords_check, 0, 1)
 
-        self.skip_existing_check = QCheckBox(
-            "Skip title/caption if file already has them"
-        )
-        self.skip_existing_check.setChecked(False)
-        checks_grid.addWidget(self.skip_existing_check, 1, 0)
-
         self.describe_people_check = QCheckBox(
             "Describe people in photos (positions, roles, actions)"
         )
@@ -3447,11 +3527,34 @@ class PhotoScribe(QMainWindow):
         self.auto_write_check.setToolTip(
             "When on, metadata is written to your files as soon as generation\n"
             "finishes — useful for leaving a large folder to run unattended.\n"
-            "Honours your backup/append/skip options below."
+            "Honours your backup, keyword and title/caption options."
         )
-        checks_grid.addWidget(self.auto_write_check, 4, 0)
+        checks_grid.addWidget(self.auto_write_check, 1, 0)
 
         options_layout.addLayout(checks_grid)
+
+        existing_row = QHBoxLayout()
+        self.text_mode_combos = {}
+        for name in ("title", "caption"):
+            mode_label = QLabel(f"Existing {name}")
+            mode_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+            mode_label.setFixedWidth(110)
+            existing_row.addWidget(mode_label)
+            combo = QComboBox()
+            for mode_id, mode_text in TEXT_MODES:
+                combo.addItem(mode_text, mode_id)
+            combo.setFixedWidth(170)
+            combo.setToolTip(
+                f"What to do when a photo already has a {name}.\n"
+                f"Photos without one always get the new {name}.\n"
+                "Add to existing puts the new text after what's there. Doing\n"
+                "that again to the same files in a later session adds more."
+            )
+            existing_row.addWidget(combo)
+            existing_row.addSpacing(16)
+            self.text_mode_combos[name] = combo
+        existing_row.addStretch()
+        options_layout.addLayout(existing_row)
 
         sidecar_naming_row = QHBoxLayout()
         sidecar_naming_label = QLabel("DAM")
@@ -3874,8 +3977,12 @@ class PhotoScribe(QMainWindow):
         self.backup_check.setChecked(backup == "true")
         append_kw = self.settings.value("append_keywords", "false")
         self.append_keywords_check.setChecked(append_kw == "true")
-        skip_existing = self.settings.value("skip_existing", "false")
-        self.skip_existing_check.setChecked(skip_existing == "true")
+        # Before 1.8.3 one checkbox covered both the title and the caption
+        old_skip = self.settings.value("skip_existing", "false") == "true"
+        for name, combo in self.text_mode_combos.items():
+            mode = self.settings.value(
+                f"{name}_mode", "keep" if old_skip else "replace")
+            combo.setCurrentIndex(max(combo.findData(mode), 0))
         auto_write = self.settings.value("auto_write", "false")
         self.auto_write_check.setChecked(auto_write == "true")
         sidecar = self.settings.value("use_sidecar", "true")
@@ -3927,10 +4034,8 @@ class PhotoScribe(QMainWindow):
             "append_keywords",
             "true" if self.append_keywords_check.isChecked() else "false"
         )
-        self.settings.setValue(
-            "skip_existing",
-            "true" if self.skip_existing_check.isChecked() else "false"
-        )
+        for name in self.text_mode_combos:
+            self.settings.setValue(f"{name}_mode", self._text_mode(name))
         self.settings.setValue(
             "auto_write",
             "true" if self.auto_write_check.isChecked() else "false"
@@ -4024,6 +4129,10 @@ class PhotoScribe(QMainWindow):
 
     # ── Logging ──
 
+    def _text_mode(self, name):
+        """replace, keep or add, for "title" or "caption"."""
+        return self.text_mode_combos[name].currentData() or "replace"
+
     def _worker_settings(self, post_targets, posts_only=False, photos=None):
         """Everything a generation run needs from the UI, shared by Generate
         and by Write posts so the two can't drift apart."""
@@ -4041,7 +4150,10 @@ class PhotoScribe(QMainWindow):
             # Each post adds a few hundred tokens of output on top.
             max_tokens=base + 300 * len(post_targets),
             describe_people=self.describe_people_check.isChecked(),
-            skip_existing=self.skip_existing_check.isChecked(),
+            title_mode=self._text_mode("title"),
+            caption_mode=self._text_mode("caption"),
+            use_sidecar=self.sidecar_check.isChecked(),
+            adobe_naming=self.sidecar_naming_combo.currentIndex() == 0,
             gps_lookup=self.gps_lookup_check.isChecked(),
             has_manual_location=bool(
                 self.context_fields["ctx_location"].text().strip()),
@@ -4891,6 +5003,10 @@ class PhotoScribe(QMainWindow):
         first_dir = os.path.dirname(self.photos[0].filepath)
         return os.path.join(first_dir, self._PROGRESS_FILENAME)
 
+    # Lets "Add to existing" recognise its own text after a restart
+    _TEXT_HISTORY = ("title_base", "title_written",
+                     "caption_base", "caption_written")
+
     def _save_progress(self):
         """Save current processing state to a JSON file for resume."""
         progress_file = self._get_progress_filepath()
@@ -4905,6 +5021,8 @@ class PhotoScribe(QMainWindow):
                     "caption": photo.metadata.caption,
                     "keywords": photo.metadata.keywords,
                     "posts": getattr(photo.metadata, "posts", {}) or {},
+                    **{k: getattr(photo.metadata, k)
+                       for k in self._TEXT_HISTORY},
                 }
             if photo.error_msg:
                 entry["error_msg"] = photo.error_msg
@@ -4943,6 +5061,7 @@ class PhotoScribe(QMainWindow):
                         caption=meta.get("caption", ""),
                         keywords=meta.get("keywords", []),
                         posts=dict(meta.get("posts") or {}),
+                        **{k: meta.get(k) or "" for k in self._TEXT_HISTORY},
                     )
                     photo.status = "done"
                     restored += 1
@@ -5180,12 +5299,17 @@ class PhotoScribe(QMainWindow):
             "color: #7e7c78; font-size: 10px; font-weight: 600; "
             "letter-spacing: 1px; margin-top: 4px; border: none;"
         )
-        t_kept = getattr(photo.metadata, "title_kept", False)
-        c_kept = getattr(photo.metadata, "caption_kept", False)
-        self.detail_title_label.setText("TITLE · KEPT (already on file)" if t_kept else "TITLE")
-        self.detail_title_label.setStyleSheet(kept_style if t_kept else plain_style)
-        self.detail_caption_label.setText("CAPTION · KEPT (already on file)" if c_kept else "CAPTION")
-        self.detail_caption_label.setStyleSheet(kept_style if c_kept else plain_style)
+        for name, label in (("title", self.detail_title_label),
+                            ("caption", self.detail_caption_label)):
+            base = " ".join(getattr(photo.metadata, name + "_base").split())
+            note = ""
+            if getattr(photo.metadata, name + "_kept"):
+                note = " · KEPT (already on file)"
+            elif base and self._text_mode(name) == "add":
+                shown = base if len(base) <= 30 else base[:30] + "…"
+                note = f" · GOES AFTER “{shown}”"
+            label.setText(name.upper() + note)
+            label.setStyleSheet(kept_style if note else plain_style)
         kw_count = len(photo.metadata.keywords)
         self.kw_count_label.setText(f"{kw_count} keyword{'s' if kw_count != 1 else ''}")
         posts = getattr(photo.metadata, "posts", None) or {}
@@ -5338,7 +5462,8 @@ class PhotoScribe(QMainWindow):
                 f"Write metadata to {len(completed)} file(s)?\n\n"
                 f"{'Backup files will be created.' if self.backup_check.isChecked() else 'WARNING: No backup will be created!'}\n"
                 f"{'Keywords will be appended to existing.' if self.append_keywords_check.isChecked() else 'Keywords will replace existing.'}\n"
-                f"{'Title/caption will be skipped if already present.' if self.skip_existing_check.isChecked() else 'Title/caption will be overwritten.'}"
+                f"Existing titles: {self.text_mode_combos['title'].currentText().lower()}.\n"
+                f"Existing captions: {self.text_mode_combos['caption'].currentText().lower()}."
                 f"{sidecar_note}{gps_note}",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes
@@ -5369,7 +5494,8 @@ class PhotoScribe(QMainWindow):
             items=items,
             backup=self.backup_check.isChecked(),
             append_keywords=self.append_keywords_check.isChecked(),
-            skip_existing=self.skip_existing_check.isChecked(),
+            title_mode=self._text_mode("title"),
+            caption_mode=self._text_mode("caption"),
             use_sidecar=use_sidecar,
             adobe_naming=adobe_naming,
             gps_by_file=gps_by_file,
@@ -5517,6 +5643,8 @@ class PhotoScribe(QMainWindow):
                     caption=caption,
                     keywords=keywords,
                     posts=posts,
+                    **{k: getattr(photo.metadata, k, "")
+                       for k in self._TEXT_HISTORY},
                 )
                 photo.status = "done"
                 matched += 1
