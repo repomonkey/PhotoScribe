@@ -2,6 +2,12 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.4] — 2026-12-17
+
+### Added
+- **Skip photos that already have a title, caption and keywords.** A new option in Settings leaves those photos out before anything is sent to the model, so a folder can be run again after adding photos or after some failed, and only the unfinished ones are processed. It reads what is in each file (and, for RAW files, its .xmp sidecar first), so photos captioned in Lightroom or other software are skipped too. Camera text in the caption field doesn't count. Skipped photos show as Skipped in the list, and Regenerate on a photo always processes it. Off by default.
+- **PhotoScribe in the Linux applications menu.** On Linux, `install.sh` now adds a launcher to `~/.local/share/applications`, so after the first install PhotoScribe opens from the menu or dock without running the script again. Run `./install.sh` again after updating, in case dependencies changed.
+
 ## [1.8.3] — 2026-12-02
 
 ### Added

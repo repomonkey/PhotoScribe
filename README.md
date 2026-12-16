@@ -191,6 +191,7 @@ If you need consistent keywording across your catalogue, paste in your keyword l
 - **Create backup files** — makes a `.original` copy of each file before writing. On by default. Turn it off once you trust the workflow
 - **Append keywords** — adds new keywords to any existing ones rather than replacing them
 - **Existing title / Existing caption** — what to do when a photo already has one, set separately: *Replace* it, *Keep existing* (useful for re-running to add keywords to already-captioned files, or if you keep an ID in the title), or *Add to existing*, which puts the new text after the old. Text that cameras write by themselves, such as "OLYMPUS DIGITAL CAMERA", doesn't count as a caption
+- **Skip photos that already have a title, caption and keywords** — leaves complete photos out before anything is sent to the model, so you can run a whole folder again and only new or failed photos are processed. It goes by what's in each file or its .xmp sidecar, so photos captioned in other software count too
 - **Describe people in photos** — instructs the AI to describe people's positions, roles, and actions (it never tries to identify anyone by name)
 - **Auto-deduplicate similar keywords** — collapses plural and case variants so you don't end up with both "tree" and "trees"
 - **Keyword density** — Fewer / Standard / More, if you want shorter or richer keyword sets
@@ -246,6 +247,8 @@ cd PhotoScribe
 ./install.sh       # macOS/Linux — handles venv, dependencies, and launches
 install.bat        # Windows
 ```
+
+On Linux, `install.sh` also adds PhotoScribe to your applications menu, so after the first run you can start it from there or pin it to your dock. Run `./install.sh` again after pulling an update, in case the dependencies changed.
 
 To build the macOS app bundle yourself:
 

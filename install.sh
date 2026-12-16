@@ -185,6 +185,42 @@ pip install -q --upgrade pip
 pip install -q -r "$SCRIPT_DIR/requirements.txt"
 echo -e "${GREEN}✓${NC} Dependencies installed"
 
+# ── Linux: add PhotoScribe to the applications menu ──
+# Starts the app straight from the venv, so after this first run it opens
+# from the menu or dock like any other app. Run ./install.sh again after
+# updating PhotoScribe, in case its dependencies changed.
+if [ "$OS" = "linux" ]; then
+    APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    DESKTOP_FILE="$APPS_DIR/photoscribe.desktop"
+    case "$SCRIPT_DIR" in
+        *[\"\`\$\\]*)
+            echo -e "${YELLOW}⚠${NC} Skipped the menu launcher: the folder path contains \" \` \$ or \\"
+            ;;
+        *)
+            mkdir -p "$APPS_DIR"
+            cat > "$DESKTOP_FILE" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=PhotoScribe
+GenericName=Photo metadata generator
+Comment=Titles, captions and keywords for your photos, using a local AI model
+Exec="$VENV_DIR/bin/python" "$SCRIPT_DIR/photoscribe.py"
+Path=$SCRIPT_DIR
+Icon=$SCRIPT_DIR/icon.png
+Terminal=false
+Categories=Graphics;Photography;
+StartupNotify=true
+DESKTOP
+            chmod 644 "$DESKTOP_FILE"
+            if command -v update-desktop-database &>/dev/null; then
+                update-desktop-database "$APPS_DIR" &>/dev/null || true
+            fi
+            echo -e "${GREEN}✓${NC} Added PhotoScribe to your applications menu"
+            echo "  (to remove it: rm \"$DESKTOP_FILE\")"
+            ;;
+    esac
+fi
+
 # ── Launch ──
 echo ""
 echo -e "${BOLD}Launching PhotoScribe...${NC}"

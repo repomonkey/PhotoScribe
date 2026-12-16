@@ -61,7 +61,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -845,7 +845,7 @@ class OllamaWorker(QThread):
                  gps_lookup=False, has_manual_location=False,
                  exif_date=False, has_manual_date=False,
                  file_style="catalogue", post_targets=None, first_person=False,
-                 posts_only=False):
+                 posts_only=False, skip_complete=False, force_paths=None):
         super().__init__()
         self.photos = photos
         self.model = model
@@ -879,6 +879,11 @@ class OllamaWorker(QThread):
         # Write posts for photos that already have their metadata, without
         # regenerating the title, caption or keywords (Results → Write posts).
         self.posts_only = posts_only and bool(self.post_targets)
+        # Leave out photos that already have a title, caption and keywords, so
+        # a folder can be run again for its new or failed photos. Photos the
+        # user asked to regenerate are never left out.
+        self.skip_complete = skip_complete and not self.posts_only
+        self.force_paths = set(force_paths or [])
         self._last_rate = None
         self._logged_no_location = False
         self._cancelled = False
@@ -1503,7 +1508,25 @@ class OllamaWorker(QThread):
         # photos that are already done — that's the point of it.
         pending = [(i, photo) for i, photo in enumerate(self.photos)
                    if self.posts_only or photo.status != "done"]
-        if not pending:
+        if pending and self.skip_complete:
+            self.log_message.emit(
+                "Checking for photos that already have a title, caption "
+                "and keywords...")
+            complete = MetadataWriter.find_complete(
+                [p.filepath for _, p in pending
+                 if p.filepath not in self.force_paths],
+                self.use_sidecar, self.adobe_naming)
+            if complete:
+                for i, photo in pending:
+                    if photo.filepath in complete:
+                        self.progress.emit(i, "skipped")
+                pending = [(i, p) for i, p in pending
+                           if p.filepath not in complete]
+                self.log_message.emit(
+                    f"Skipped {len(complete)} photo"
+                    f"{'s' if len(complete) != 1 else ''} that already "
+                    "had a title, caption and keywords")
+        if not pending or self._cancelled:
             self.finished_all.emit()
             return
 
@@ -1764,41 +1787,89 @@ class MetadataWriter:
         try:
             exiftool = MetadataWriter.find_exiftool() or "exiftool"
             result = _run(
-                [exiftool, "-j",
-                 "-IPTC:ObjectName", "-XMP:Title",
-                 "-IPTC:Caption-Abstract", "-XMP:Description", "-EXIF:ImageDescription",
-                 "-IPTC:Keywords", "-XMP:Subject",
-                 filepath],
+                [exiftool, "-j", *MetadataWriter._READ_TAGS, filepath],
                 capture_output=True, text=True, timeout=15
             )
             if result.returncode == 0:
                 # Numbers stay as text: an ID like 2024.10 isn't 2024.1
                 data = json.loads(result.stdout, parse_int=str, parse_float=str)
                 if data:
-                    entry = data[0]
-                    title = MetadataWriter._first_text(
-                        entry, ("ObjectName", "Title"))
-                    caption = MetadataWriter._first_text(
-                        entry, ("Caption-Abstract", "Description",
-                                "ImageDescription"), title=title)
-                    keywords = entry.get("Keywords")
-                    if not keywords:
-                        keywords = entry.get("Subject") or []
-                    # ExifTool -j returns a purely-numeric keyword (e.g. a year
-                    # like 2025) as a JSON number, and a single value isn't a
-                    # list. Normalise to a list of non-empty strings so callers
-                    # can safely call .lower()/.strip() on every element.
-                    if not isinstance(keywords, list):
-                        keywords = [keywords]
-                    keywords = [str(k).strip() for k in keywords
-                                if k is not None and str(k).strip()]
-                    return title, caption, keywords
+                    return MetadataWriter._parse_entry(data[0])
             elif strict:
                 raise RuntimeError(result.stderr or "ExifTool failed")
         except Exception as e:
             if strict:
                 raise RuntimeError(f"couldn't read existing metadata: {e}")
         return "", "", []
+
+    _READ_TAGS = ["-IPTC:ObjectName", "-XMP:Title",
+                  "-IPTC:Caption-Abstract", "-XMP:Description",
+                  "-EXIF:ImageDescription", "-IPTC:Keywords", "-XMP:Subject"]
+
+    @staticmethod
+    def _parse_entry(entry):
+        """(title, caption, keywords) from one ExifTool -j entry."""
+        title = MetadataWriter._first_text(entry, ("ObjectName", "Title"))
+        caption = MetadataWriter._first_text(
+            entry, ("Caption-Abstract", "Description", "ImageDescription"),
+            title=title)
+        keywords = entry.get("Keywords")
+        if not keywords:
+            keywords = entry.get("Subject") or []
+        # ExifTool -j returns a purely-numeric keyword (e.g. a year like 2025)
+        # as a JSON number, and a single value isn't a list. Normalise to a
+        # list of non-empty strings so callers can safely call .lower()/.strip()
+        # on every element.
+        if not isinstance(keywords, list):
+            keywords = [keywords]
+        keywords = [str(k).strip() for k in keywords
+                    if k is not None and str(k).strip()]
+        return title, caption, keywords
+
+    @staticmethod
+    def find_complete(filepaths, use_sidecar=False, adobe_naming=False,
+                      chunk=50):
+        """The files that already have a title, a caption and keywords, read
+        the way a write would find them (a RAW's sidecar first, then the RAW).
+        Camera text in the caption field doesn't count. Reads many files per
+        ExifTool call, because a folder can hold thousands."""
+        key = lambda f: os.path.normcase(os.path.abspath(str(f)))
+        sources = {}  # photo -> files to read, most important first
+        for fp in filepaths:
+            files = []
+            if use_sidecar and Path(fp).suffix.lower() in RAW_EXTENSIONS:
+                xmp_path = MetadataWriter._sidecar_path(fp, adobe_naming)
+                if xmp_path.exists():
+                    files.append(str(xmp_path))
+            files.append(str(fp))
+            sources[fp] = files
+        wanted = [f for files in sources.values() for f in files]
+        found = {}
+        exiftool = MetadataWriter.find_exiftool() or "exiftool"
+        for start in range(0, len(wanted), chunk):
+            part = wanted[start:start + chunk]
+            try:
+                result = _run([exiftool, "-j", *MetadataWriter._READ_TAGS,
+                               *part],
+                              capture_output=True, text=True, timeout=120)
+                data = json.loads(result.stdout or "[]",
+                                  parse_int=str, parse_float=str)
+            except Exception:
+                continue  # unreadable files just aren't skipped
+            for entry in data:
+                found[key(entry.get("SourceFile", ""))] = \
+                    MetadataWriter._parse_entry(entry)
+        complete = set()
+        for fp, files in sources.items():
+            title = caption = ""
+            keywords = []
+            for f in files:
+                t, c, k = found.get(key(f), ("", "", []))
+                title, caption = title or t, caption or c
+                keywords = keywords or k
+            if title and caption and keywords:
+                complete.add(fp)
+        return complete
 
     @staticmethod
     def _first_text(entry, tags, title=None):
@@ -2916,6 +2987,7 @@ class StatusDot(QLabel):
         "pending": "#5f5f66",
         "processing": "#d1935e",
         "done": "#7bc9a0",
+        "skipped": "#6f8fa8",
         "error": "#e2796a",
     }
 
@@ -3531,6 +3603,20 @@ class PhotoScribe(QMainWindow):
         )
         checks_grid.addWidget(self.auto_write_check, 1, 0)
 
+        self.skip_complete_check = QCheckBox(
+            "Skip photos that already have a title, caption and keywords"
+        )
+        self.skip_complete_check.setChecked(False)
+        self.skip_complete_check.setToolTip(
+            "Leaves those photos out before anything is sent to the model,\n"
+            "so you can run a whole folder again and only its new or failed\n"
+            "photos are processed. Goes by what's in the file (or its .xmp\n"
+            "sidecar), so photos captioned in other software count too.\n"
+            "Text the camera wrote by itself doesn't count as a caption.\n"
+            "Regenerate (right-click a photo) always processes it."
+        )
+        checks_grid.addWidget(self.skip_complete_check, 4, 0, 1, 2)
+
         options_layout.addLayout(checks_grid)
 
         existing_row = QHBoxLayout()
@@ -3985,6 +4071,8 @@ class PhotoScribe(QMainWindow):
             combo.setCurrentIndex(max(combo.findData(mode), 0))
         auto_write = self.settings.value("auto_write", "false")
         self.auto_write_check.setChecked(auto_write == "true")
+        self.skip_complete_check.setChecked(
+            self.settings.value("skip_complete", "false") == "true")
         sidecar = self.settings.value("use_sidecar", "true")
         self.sidecar_check.setChecked(sidecar == "true")
         sidecar_naming = self.settings.value("sidecar_naming", "0")
@@ -4039,6 +4127,10 @@ class PhotoScribe(QMainWindow):
         self.settings.setValue(
             "auto_write",
             "true" if self.auto_write_check.isChecked() else "false"
+        )
+        self.settings.setValue(
+            "skip_complete",
+            "true" if self.skip_complete_check.isChecked() else "false"
         )
         self.settings.setValue(
             "use_sidecar",
@@ -4164,6 +4256,8 @@ class PhotoScribe(QMainWindow):
             post_targets=post_targets,
             first_person=self.first_person_check.isChecked(),
             posts_only=posts_only,
+            skip_complete=self.skip_complete_check.isChecked(),
+            force_paths=getattr(self, "_force_paths", None),
         )
 
     def _write_posts_for_current(self):
@@ -4541,13 +4635,8 @@ class PhotoScribe(QMainWindow):
             # Status text
             status_item = QTableWidgetItem(photo.status.capitalize())
             status_item.setFlags(status_item.flags() & ~Qt.ItemIsEditable)
-            status_colours = {
-                "pending": "#5f5f66",
-                "processing": "#d1935e",
-                "done": "#7bc9a0",
-                "error": "#e2796a",
-            }
-            status_item.setForeground(QColor(status_colours.get(photo.status, "#5f5f66")))
+            status_item.setForeground(
+                QColor(StatusDot.COLOURS.get(photo.status, "#5f5f66")))
             self.photo_table.setItem(row, 2, status_item)
 
             # Title preview
@@ -4580,8 +4669,8 @@ class PhotoScribe(QMainWindow):
         self.photo_table.setItem(row, 1, item)
         status_item = QTableWidgetItem(photo.status.capitalize())
         status_item.setFlags(status_item.flags() & ~Qt.ItemIsEditable)
-        status_colours = {"pending": "#5f5f66", "processing": "#d1935e", "done": "#7bc9a0", "error": "#e2796a"}
-        status_item.setForeground(QColor(status_colours.get(photo.status, "#5f5f66")))
+        status_item.setForeground(
+            QColor(StatusDot.COLOURS.get(photo.status, "#5f5f66")))
         self.photo_table.setItem(row, 2, status_item)
         title_text = photo.metadata.title if photo.metadata else ""
         title_item = QTableWidgetItem(title_text)
@@ -4621,7 +4710,12 @@ class PhotoScribe(QMainWindow):
         if count == 0:
             return
         self.log(f"Regenerating {count} photo{'s' if count != 1 else ''}...")
-        self._start_processing()
+        self._force_paths = {self.photos[i].filepath for i in indices
+                             if 0 <= i < len(self.photos)}
+        try:
+            self._start_processing()
+        finally:
+            self._force_paths = None
 
     def _on_photo_selected(self, row, col, prev_row, prev_col):
         pass  # Could show preview in future
@@ -5174,8 +5268,11 @@ class PhotoScribe(QMainWindow):
             return
         self.photos[index].status = status
         self._update_photo_row(index)
+        if status == "skipped":
+            # Not part of the ETA: nothing was sent to the model
+            self._gen_total = max(getattr(self, "_gen_total", 1) - 1, 0)
         self.progress_bar.setValue(
-            sum(1 for p in self.photos if p.status in ("done", "error"))
+            sum(1 for p in self.photos if p.status in ("done", "error", "skipped"))
         )
 
     def _on_result(self, index, result):
@@ -5192,7 +5289,7 @@ class PhotoScribe(QMainWindow):
 
         self._update_photo_row(index)
         self.progress_bar.setValue(
-            sum(1 for p in self.photos if p.status in ("done", "error"))
+            sum(1 for p in self.photos if p.status in ("done", "error", "skipped"))
         )
 
         # Live ETA based on average time per processed photo
@@ -5213,6 +5310,7 @@ class PhotoScribe(QMainWindow):
 
         done = sum(1 for p in self.photos if p.status == "done")
         errors = sum(1 for p in self.photos if p.status == "error")
+        skipped = sum(1 for p in self.photos if p.status == "skipped")
 
         # Batch timing (from the worker)
         timing = ""
@@ -5221,7 +5319,10 @@ class PhotoScribe(QMainWindow):
             avg_t = self.worker.batch_avg_time
             timing = f" in {total_t:.1f}s (avg {avg_t:.1f}s)"
 
-        self.status_label.setText(f"Finished: {done} processed, {errors} errors")
+        self.status_label.setText(
+            f"Finished: {done} processed, "
+            + (f"{skipped} skipped, " if skipped else "")
+            + f"{errors} errors")
         if timing:
             total_photos = len(self.photos)
             self.photo_count_label.setText(
@@ -6218,6 +6319,10 @@ class PhotoScribe(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("PhotoScribe")
+    # Matches photoscribe.desktop (written by install.sh), so Linux docks
+    # show the PhotoScribe icon for the window rather than a generic one.
+    app.setDesktopFileName("photoscribe")
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET)
 

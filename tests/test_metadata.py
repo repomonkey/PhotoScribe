@@ -1857,3 +1857,93 @@ class TestAppWritePath:
         t = _tags(f, "-XMP:Title", "-XMP:Description", "-IPTC:Keywords")
         assert t["XMP:Description"] == cap
         assert t["XMP:Title"] == "A & B" and t["IPTC:Keywords"] == "R&B"
+
+
+# ── Skip photos that are already complete (v1.8.4) ──
+
+@needs_exiftool
+class TestSkipComplete:
+    """Richard: run a folder again and only its new or failed photos go to
+    the model. Complete means a title, a caption and keywords on file."""
+
+    def _dng(self, path, *args):
+        tif = path.with_suffix(".tif")
+        Image.new("RGB", (32, 32)).save(str(tif))
+        raw = tif.rename(path)
+        if args:
+            photoscribe._run([MetadataWriter.find_exiftool(),
+                              "-overwrite_original", *args, str(raw)],
+                             capture_output=True)
+        return raw
+
+    def test_find_complete(self, tmp_path):
+        full = _seed_jpeg(tmp_path / "full.jpg", "-XMP:Title=T",
+                          "-XMP:Description=C", "-IPTC:Keywords=k")
+        no_kw = _seed_jpeg(tmp_path / "nokw.jpg", "-XMP:Title=T",
+                           "-XMP:Description=C")
+        junk = _seed_jpeg(tmp_path / "junk.jpg", "-XMP:Title=T",
+                          "-EXIF:ImageDescription=" + " " * 31,
+                          "-IPTC:Keywords=k")
+        bare = _seed_jpeg(tmp_path / "bare.jpg")
+        files = [str(f) for f in (full, no_kw, junk, bare)]
+        assert MetadataWriter.find_complete(files) == {str(full)}
+        # Several ExifTool calls give the same answer as one
+        assert MetadataWriter.find_complete(files, chunk=1) == {str(full)}
+
+    def test_sidecar_and_raw_together(self, tmp_path):
+        # Title in the RAW, caption and keywords in the Lightroom sidecar
+        raw = self._dng(tmp_path / "a.dng", "-XMP:Title=q00488")
+        photoscribe._run([MetadataWriter.find_exiftool(), "-o",
+                          str(tmp_path / "a.xmp"), "-XMP:Description=Cap",
+                          "-XMP:Subject=pub", str(raw)], capture_output=True)
+        assert MetadataWriter.find_complete(
+            [str(raw)], use_sidecar=True, adobe_naming=True) == {str(raw)}
+        # Without sidecars, the RAW alone isn't complete
+        assert MetadataWriter.find_complete([str(raw)]) == set()
+
+    def test_missing_and_odd_paths(self, tmp_path):
+        odd = _seed_jpeg(tmp_path / "Café & co $x.jpg", "-XMP:Title=T",
+                         "-XMP:Description=C", "-XMP:Subject=k")
+        gone = str(tmp_path / "gone.jpg")
+        assert MetadataWriter.find_complete([gone, str(odd)]) == {str(odd)}
+
+    def _run(self, monkeypatch, photos, **kw):
+        sent = []
+        w = make_worker(photos=photos, backend="openai", describe_people=False,
+                        **kw)
+        monkeypatch.setattr(w, "_encode_image", lambda fp: "img")
+        monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
+
+        def model(img, prompt):
+            sent.append(1)
+            return json.dumps({"title": "N", "caption": "M", "keywords": ["z"]})
+        monkeypatch.setattr(w, "_call_openai", model)
+        status, results = {}, {}
+        w.progress.connect(lambda i, s: status.__setitem__(i, s))
+        w.result.connect(lambda i, r: results.__setitem__(i, r))
+        w.run()
+        return status, results, len(sent)
+
+    def test_worker_skips_complete_photos(self, qapp, monkeypatch, tmp_path):
+        full = _seed_jpeg(tmp_path / "full.jpg", "-XMP:Title=T",
+                          "-XMP:Description=C", "-IPTC:Keywords=k")
+        new = _seed_jpeg(tmp_path / "new.jpg")
+        photos = [PhotoItem(filepath=str(f), filename=f.name) for f in (full, new)]
+        status, results, calls = self._run(monkeypatch, photos,
+                                           skip_complete=True)
+        assert status[0] == "skipped" and 0 not in results
+        assert 1 in results and calls == 1
+
+    def test_off_by_default_and_regenerate_forces(self, qapp, monkeypatch, tmp_path):
+        full = _seed_jpeg(tmp_path / "full.jpg", "-XMP:Title=T",
+                          "-XMP:Description=C", "-IPTC:Keywords=k")
+        photos = [PhotoItem(filepath=str(full), filename="full.jpg")]
+        assert self._run(monkeypatch, photos)[2] == 1
+        photos[0].status = "pending"
+        assert self._run(monkeypatch, photos, skip_complete=True,
+                         force_paths=[str(full)])[2] == 1
+
+    def test_posts_only_never_skips(self):
+        w = make_worker(post_targets=["instagram"], posts_only=True,
+                        skip_complete=True)
+        assert w.skip_complete is False
