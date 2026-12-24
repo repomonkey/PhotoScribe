@@ -1947,3 +1947,37 @@ class TestSkipComplete:
         w = make_worker(post_targets=["instagram"], posts_only=True,
                         skip_complete=True)
         assert w.skip_complete is False
+
+
+# ── Menus: visible arrow, and disabled looks disabled (v1.8.5) ──
+
+class TestMenus:
+    """The DAM menu is off without sidecars, but looked the same, so clicking
+    it seemed broken."""
+
+    def _pixels(self, combo, x0, x1):
+        img = combo.grab().toImage()
+        ratio = img.devicePixelRatio()
+        return {img.pixelColor(x, y).name()
+                for x in range(int(x0 * ratio), int(x1 * ratio))
+                for y in range(int(10 * ratio), img.height() - int(10 * ratio))}
+
+    def test_every_menu_has_an_arrow(self, qapp):
+        from PySide6.QtWidgets import QComboBox
+        win = photoscribe.PhotoScribe()
+        win.setStyleSheet(photoscribe.STYLESHEET)
+        menus = [c for c in win.findChildren(QComboBox)]
+        assert len(menus) >= 8
+        assert all(isinstance(c, photoscribe.ComboBox) for c in menus)
+        c = win.sidecar_naming_combo
+        assert len(self._pixels(c, c.width() - 21, c.width() - 11)) > 1
+
+    def test_dam_menu_greys_out_without_sidecars(self, qapp):
+        win = photoscribe.PhotoScribe()
+        win.setStyleSheet(photoscribe.STYLESHEET)
+        c = win.sidecar_naming_combo
+        win.sidecar_check.setChecked(True)
+        on = self._pixels(c, 8, 60)
+        win.sidecar_check.setChecked(False)
+        assert not c.isEnabled()
+        assert self._pixels(c, 8, 60) != on

@@ -61,7 +61,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.4"
+APP_VERSION = "1.8.5"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -71,7 +71,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QStyledItemDelegate, QStyle
 )
 from PySide6.QtCore import (
-    Qt, Signal, QThread, QSize, QMimeData, QTimer, QSettings, QUrl, QRectF
+    Qt, Signal, QThread, QSize, QMimeData, QTimer, QSettings, QUrl, QRectF, QPointF
 )
 from PySide6.QtGui import (
     QPixmap, QImage, QDragEnterEvent, QDropEvent, QFont, QColor,
@@ -2667,6 +2667,11 @@ QComboBox::drop-down {
     border: none;
     width: 24px;
 }
+QComboBox:disabled {
+    background-color: #1d1d20;
+    border-color: #26262a;
+    color: #5f5f66;
+}
 
 QLineEdit, QTextEdit, QPlainTextEdit {
     background-color: #17171a;
@@ -2979,6 +2984,27 @@ class DropZone(QFrame):
 
 
 # ─────────────────────────────────────────────────────────
+# Drop-down menu with a visible arrow
+# ─────────────────────────────────────────────────────────
+
+class ComboBox(QComboBox):
+    """The stylesheet removes Qt's own arrow, which left menus looking like
+    text boxes. Drawn here so there's no image file to bundle."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        colour = "#a8a5a0" if self.isEnabled() else "#48484e"
+        painter.setPen(QPen(QColor(colour), 1.6, Qt.SolidLine,
+                            Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 16, self.height() / 2
+        painter.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2),
+                              QPointF(x + 4, y - 2)])
+        painter.end()
+
+
+# ─────────────────────────────────────────────────────────
 # Status indicator widget
 # ─────────────────────────────────────────────────────────
 
@@ -3211,7 +3237,7 @@ class PhotoScribe(QMainWindow):
         # Model selection
         model_group = QGroupBox("MODEL")
         model_layout = QHBoxLayout(model_group)
-        self.model_combo = QComboBox()
+        self.model_combo = ComboBox()
         self.model_combo.setMinimumWidth(200)
         model_layout.addWidget(self.model_combo)
         refresh_btn = QPushButton("Refresh")
@@ -3283,7 +3309,7 @@ class PhotoScribe(QMainWindow):
         preset_label.setStyleSheet("color: #7e7c78; font-size: 11px;")
         preset_row.addWidget(preset_label)
 
-        self.prompt_preset_combo = QComboBox()
+        self.prompt_preset_combo = ComboBox()
         self.prompt_preset_combo.setMinimumWidth(160)
         self.prompt_preset_combo.currentTextChanged.connect(self._on_prompt_preset_selected)
         preset_row.addWidget(self.prompt_preset_combo)
@@ -3323,7 +3349,7 @@ class PhotoScribe(QMainWindow):
         style_label = QLabel("Caption written to the file:")
         style_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
         style_row.addWidget(style_label)
-        self.file_style_combo = QComboBox()
+        self.file_style_combo = ComboBox()
         for sid, label, _ in FILE_STYLES:
             self.file_style_combo.addItem(label, sid)
         self.file_style_combo.setToolTip(
@@ -3500,7 +3526,7 @@ class PhotoScribe(QMainWindow):
         clock_lbl = QLabel("Camera clock:")
         clock_lbl.setStyleSheet("color: #8f8d89; font-size: 11px;")
         gpx_inner.addWidget(clock_lbl)
-        self.gpx_offset_combo = QComboBox()
+        self.gpx_offset_combo = ComboBox()
         self.gpx_offset_combo.addItem("Auto", None)
         for hours in GPX_UTC_OFFSETS:
             self.gpx_offset_combo.addItem(_fmt_utc_offset(hours), hours)
@@ -3626,7 +3652,7 @@ class PhotoScribe(QMainWindow):
             mode_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
             mode_label.setFixedWidth(110)
             existing_row.addWidget(mode_label)
-            combo = QComboBox()
+            combo = ComboBox()
             for mode_id, mode_text in TEXT_MODES:
                 combo.addItem(mode_text, mode_id)
             combo.setFixedWidth(170)
@@ -3644,16 +3670,22 @@ class PhotoScribe(QMainWindow):
 
         sidecar_naming_row = QHBoxLayout()
         sidecar_naming_label = QLabel("DAM")
-        sidecar_naming_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        sidecar_naming_label.setStyleSheet(
+            "QLabel { color: #8f8d89; font-size: 12px; }"
+            "QLabel:disabled { color: #5f5f66; }")
         sidecar_naming_label.setFixedWidth(110)
         sidecar_naming_row.addWidget(sidecar_naming_label)
-        self.sidecar_naming_combo = QComboBox()
+        self.sidecar_naming_combo = ComboBox()
         self.sidecar_naming_combo.addItems([
             "Adobe / Lightroom / PhotoLab  (photo.xmp)",
             "Darktable / DigiKam  (photo.cr2.xmp)",
         ])
         self.sidecar_naming_combo.setCurrentIndex(0)
-        self.sidecar_naming_combo.setFixedWidth(300)
+        self.sidecar_naming_combo.setFixedWidth(340)
+        self.sidecar_naming_combo.setToolTip(
+            "How .xmp sidecar files are named, to suit your photo software.\n"
+            "Only used when \"Write to XMP sidecar for RAW files\" is ticked."
+        )
         sidecar_naming_row.addWidget(self.sidecar_naming_combo)
         sidecar_naming_row.addStretch()
         options_layout.addLayout(sidecar_naming_row)
@@ -3665,7 +3697,7 @@ class PhotoScribe(QMainWindow):
         response_length_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
         response_length_label.setFixedWidth(110)
         response_length_row.addWidget(response_length_label)
-        self.response_length_combo = QComboBox()
+        self.response_length_combo = ComboBox()
         self.response_length_combo.addItems(["Fewer keywords", "Standard", "More keywords"])
         self.response_length_combo.setCurrentIndex(1)
         self.response_length_combo.setFixedWidth(200)

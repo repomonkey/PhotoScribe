@@ -2,6 +2,13 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5] — 2026-12-24
+
+### Fixed
+- **Menus that are switched off now look switched off.** The DAM menu only applies when "Write to XMP sidecar for RAW files" is ticked, and is disabled otherwise, but it looked the same either way, so clicking it seemed to do nothing. Disabled menus are now grey, and hovering over the DAM menu explains what it does and which option turns it on.
+- **Drop-down menus have an arrow**, so they no longer look like text boxes.
+- **The DAM menu is wide enough for its text.** The end of "(photo.xmp)" was cut off.
+
 ## [1.8.4] — 2026-12-17
 
 ### Added
